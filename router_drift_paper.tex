@@ -1,0 +1,512 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{microtype}
+\usepackage{xcolor}
+\hypersetup{
+  colorlinks=true,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black,
+  linkcolor=blue!60!black
+}
+
+\title{Explicit Routing Supervision Does Not Prevent Catastrophic Forgetting in Mixture-of-Experts Models\\
+\large A Diagnosis of Two Failure Mechanisms, a Partial Fix, and a Separability Ceiling}
+\author{Laerti Shabani \\ \small (Independent Researcher)}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Mixture-of-Experts (MoE) architectures are often motivated by an appealing
+analogy to biological cognition. A router directs computation to
+specialized sub-networks instead of engaging the entire network for every
+input, much as compartmentalized cognitive processes appear not to
+interfere with one another. This suggests MoE routing might offer a
+natural defense against catastrophic forgetting in continual learning: if
+each domain gets its own expert, learning a new domain should not
+overwrite an old one. \citet{myth2026} complicate this picture. They show
+that in production-scale MoE models, apparent expert specialization is
+mostly explained by geometric similarity in the router's linear map, not
+by anything corresponding to domain identity, and that the pattern falls
+apart under closer inspection. That leaves a question open: does
+specialization become dependable if it is supervised on purpose, instead
+of left to emerge from a routing objective alone? We test this on a
+controlled synthetic benchmark. An explicit auxiliary loss does teach a
+router correct per-domain routing during that domain's own training phase.
+But the decision does not last. It is silently overwritten during
+subsequent domains' training through two distinct mechanisms: drift in
+the shared backbone's representations, and contamination from the
+experts themselves, which sit in the residual stream and corrupt even a
+fully frozen router and backbone. A two-phase fix, continual training
+followed by a joint, non-sequential calibration pass with the backbone
+frozen, recovers substantial retention of old-domain accuracy while
+keeping most of the ability to learn new domains, and beats a tuned
+experience-replay baseline on old-domain retention at a measured cost to
+new-domain plasticity. Routing-based specialization also has a ceiling
+set by how separable domains are in input space, independent of training
+procedure: a domain with a disjoint vocabulary reaches near-perfect
+(99.9\%) routing confidence, while domains sharing a vocabulary stay stuck
+near 50\% confusion no matter how they are trained. Finally, standard
+diagonal-Fisher Elastic Weight Consolidation does not have a dependable
+operating point in this setting. A bisection of its regularization
+strength finds it either too weak to help or unpredictably disruptive
+depending on the run, the bisection itself does not reproduce under an
+identical rerun, and it underperforms simple replay everywhere we tested
+it.
+\end{abstract}
+
+\section{Introduction}
+
+The intuition motivating this work is a common one: human cognition appears
+highly compartmentalized. Recalling a specific memory, a boss fight in a
+video game, a work deadline, does not require holding unrelated knowledge
+active at the same time, and engaging with one domain does not appear to
+damage memories of another. Standard dense neural networks lack this
+property. Every parameter is shared across every input, and sequential
+training on distinct tasks or domains reliably causes catastrophic
+forgetting \citep{mccloskey1989}: performance on earlier tasks collapses as
+the network is trained on later ones, because gradient updates for the new
+task overwrite parameters that mattered for the old one.
+
+Mixture-of-Experts architectures, in which a learned router directs each
+token to a small subset of expert sub-networks, are a natural candidate for
+addressing this. If a router could learn to send each domain's inputs to a
+domain-specific expert, forgetting might stay confined to routing decisions
+instead of spreading across the whole network. Recent work casts doubt on
+whether MoE routers develop dependable specialization at all.
+\citet{myth2026} show that since MoE routers are linear maps, hidden state
+similarity is both necessary and sufficient to explain expert usage
+similarity in production-scale pretrained MoEs. Specialization patterns
+resist human interpretation: expert-activation overlap between different
+models answering the same question is no higher than between entirely
+unrelated questions ($\sim$60\%), and deeper layers can show near-identical
+expert activation across semantically unrelated inputs. They conclude that
+whatever specialization exists in standard MoE training is an emergent
+property of representation geometry, not a designed guarantee, and note
+that this could change if an explicit objective were introduced. Their
+study, being observational, does not test that possibility.
+
+That leaves a direct, testable question: does routing supervised on
+purpose hold up well enough to prevent catastrophic forgetting? We built a
+controlled synthetic benchmark to find out, added an auxiliary loss that
+teaches the router which expert belongs to which domain, and then
+diagnosed, step by step, why the result does or does not work.
+
+\section{Related Work}
+
+\textbf{Catastrophic forgetting and continual learning.} The failure of
+neural networks to retain earlier knowledge under sequential training was
+identified early \citep{mccloskey1989} and remains a central obstacle to
+continual learning. Standard mitigations include regularization-based
+approaches that penalize movement of important parameters, most notably
+Elastic Weight Consolidation \citep{ewc2017}, and rehearsal-based approaches
+that interleave a retained buffer of old-task data with new-task training
+\citep{robins1995}. We compare our approach against both families in
+Section~\ref{sec:baselines}.
+
+\textbf{Mixture-of-Experts specialization.} \citet{myth2026} is the direct
+motivation for this paper, establishing observationally that specialization
+in pretrained MoEs is geometry-driven and does not reliably correspond to
+human-interpretable domain boundaries. Their analysis is entirely
+observational; specialization is measured, never intervened on. We turn
+their open question about explicit objectives into a causal test in a
+continual-learning setting.
+
+\section{Method}
+
+\subsection{Benchmark}
+
+Three synthetic sequence-classification domains, extended to four in one
+experiment (Section~\ref{sec:separability}), share a common architecture
+and token vocabulary but require different classification rules. D0
+buckets the count of tokens exceeding a threshold. D1 buckets the value of
+the first token in the sequence. D2 identifies which of four marker tokens,
+sprinkled into the sequence at random rates, occurs most frequently. Each
+domain was independently verified learnable in isolation (80 to 100\% solo
+accuracy) before use, after an initial design using modular-arithmetic
+labels proved close to unlearnable by gradient descent, a known pathology
+related to the parity-learning problem, and was discarded.
+
+\subsection{Architecture}
+
+A small Transformer encoder (3 layers, $d_{\text{model}}=128$, 4 heads)
+with a CLS-token readout, chosen over mean-pooling after mean-pooling was
+found to dilute single-position signals (for example D1's dependence on
+only the first token) across the sequence length. The MoE variant replaces
+each layer's feedforward sublayer with a 4-expert mixture, gated by a
+per-token linear router with straight-through top-1 selection.
+
+\subsection{Training protocol}
+
+During domain $d$'s training phase, an auxiliary cross-entropy loss (weight
+0.5) supervises the router's logits directly against a fixed home expert
+for that domain, in addition to the ordinary task loss. Domains are
+introduced sequentially, D0 then D1 then D2, 25 epochs each, batch size
+256, Adam with learning rate $3\times10^{-4}$. All models for a given
+experiment are constructed sequentially with a fixed seed before any
+concurrent training begins. An early version of this study ran models
+concurrently across two GPUs with shared global RNG state, which was found
+to corrupt weight initialization nondeterministically and was corrected.
+
+\subsection{Metrics}
+
+Forgetting is peak accuracy on a domain, immediately after its own
+training, minus its final accuracy after all domains have been trained.
+Plasticity is measured both as a domain's final accuracy and, more
+precisely, as its accuracy immediately after its own dedicated training
+phase, which isolates failure to learn a domain at all from later
+forgetting of it.
+
+\section{Results}
+
+\subsection{Explicit supervision teaches correct routing, but it does not persist}
+
+Training with the auxiliary routing loss produces excellent within-phase
+specialization. Tracked epoch by epoch, a domain's router output converges
+to over 99\% confidence on its correct home expert well within its own
+training phase. Supervision works: the naive emergent specialization
+\citet{myth2026} criticize is not the only option available.
+
+This routing decision does not survive subsequent domains' training,
+however. A model with no protection (\texttt{moe\_default}) shows D0's
+routing collapsing from over 99\% confidence to a single dominant expert
+regardless of domain identity: auditing D0, D1, and D2 at the end of
+training shows all three routing to the same expert, whichever was trained
+most recently, with D0 forgetting of 0.70 to 0.75 across multiple runs.
+
+\subsection{Freezing the router alone does not prevent the drift}
+
+With the router's weights frozen immediately after D0's phase, D0's audited
+routing still degrades to the same collapsed pattern. That sounds like a
+contradiction until the mechanism is spelled out: the router's weights
+cannot change, so the only way its output for a fixed input could still go
+wrong is if the input itself changes. The input is the representation
+produced by the shared backbone, embeddings and attention, and that
+representation keeps moving. Per-epoch tracking shows this directly. With
+the router weights frozen from before D1's phase even begins, D1's routing
+output nonetheless converges toward its correct expert during D1's
+training, rising from around 34\% to over 90\% confidence, purely because
+the backbone reshapes D1's inputs into whatever region the frozen router
+already treats as correct. The same reshaping, operating on a shared token
+vocabulary and shared parameters, has to displace D0's inputs at the same
+time. That is why D0's routing degrades and D1's improves in lockstep even
+though the router itself never changes.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_lockstep_drift.png}
+\caption{Continuous routing confidence for D0 and D1, tracked every 5
+epochs across all three training phases, for \texttt{moe\_default} and
+\texttt{moe\_freeze\_router}. The two conditions are nearly
+indistinguishable. D0's confidence rises during its own phase, then
+collapses the moment D1's phase begins while D1's confidence rises in the
+same window; both D0 and D1 then collapse together the moment D2's phase
+begins. The router in \texttt{moe\_freeze\_router} is frozen for the
+entire span shown after the first vertical line, so this movement is
+produced entirely by the backbone, not by any change in the router's own
+weights.}
+\label{fig:lockstep}
+\end{figure}
+
+\subsection{Freezing the backbone and the router together fails for a different reason}
+
+The natural next step is to also freeze the backbone, preventing the drift
+responsible for the previous finding. We tested this as a $2\times2$
+decomposition: freeze router only, freeze backbone only, freeze both,
+freeze neither.
+
+Freezing the backbone alone, with the router left trainable, fails for a
+related but distinct reason: the router's own weights remain subject to
+ordinary sequential overwriting by later domains' auxiliary loss targets,
+so even with a stable input representation, the router itself forgets
+earlier assignments through standard weight overwriting, the failure mode
+originally hypothesized for the router-only case and now cleanly isolated.
+
+Freezing both the backbone and the router, apparently the fully safe
+option, also fails, and does so in a way we did not originally anticipate.
+It does not simply protect D0 at the cost of new-domain plasticity, the
+classic stability-plasticity tradeoff. It degrades performance on every
+domain roughly equally (D0 final accuracy around 0.26, D1 final accuracy
+around 0.29, both near chance), and the routing audit shows the router
+unable to tell any of the domains apart, splitting its output between two
+experts almost uniformly no matter which domain's data it is shown. The
+explanation is architectural. The expert feedforward sublayers have to
+stay trainable for the model to learn anything about new domains, but
+experts are not isolated side networks; they sit directly in the residual
+stream, exactly as an ordinary Transformer feedforward sublayer does. A
+newly-trained expert's output therefore still alters the representation
+flowing into every subsequent layer's frozen router, for every domain's
+input, not only the new one. Freezing a component's own weights does not
+freeze its output if something upstream in the same computational pathway
+is still being trained, and in this architecture that upstream set
+includes the very sub-networks continual learning needs to keep
+trainable.
+
+\subsection{Routing specialization has a separability-dependent ceiling}
+\label{sec:separability}
+
+We tested a candidate two-phase fix, \texttt{moe\_calibrate}: train
+sequentially and continually as in the naive case, allowing the backbone to
+drift and converge to whatever representation it ends up at, then freeze
+the backbone at its final state and perform a joint, non-sequential
+calibration pass, interleaving minibatches from all domains together, to
+re-teach the router, experts, and classification head against the
+now-stable backbone. Because calibration is not sequential, it sidesteps
+catastrophic forgetting by construction during that phase.
+
+With a stabilized calibration procedure (cosine learning-rate decay over 40
+epochs, final metric averaged over the last three evaluation checkpoints
+rather than a single possibly noisy epoch, averaged over 3 seeds),
+\texttt{moe\_calibrate} achieves the accuracies in Table~\ref{tab:calibrate}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{\texttt{moe\_calibrate} final accuracy, mean $\pm$ std over 3 seeds.}
+\label{tab:calibrate}
+\begin{tabular}{lc}
+\toprule
+Domain & Accuracy \\
+\midrule
+D0 & $0.597 \pm 0.003$ \\
+D1 & $0.688 \pm 0.003$ \\
+D2 & $0.793 \pm 0.002$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The routing audit reveals a specific and informative limitation, however:
+D0 and D1, both built from statistical rules over the same shared token
+vocabulary, remain confused with each other even after calibration,
+splitting close to 48/50\% between their two experts. D2, distinguished by
+literal marker tokens, is separated almost perfectly (over 93\%).
+
+To test whether this is a fundamental limit and not just an artifact of
+these two specific domains, we added a fourth domain, D3, built from a
+token vocabulary disjoint from D0 through D2 (tokens 100 to 149 instead of
+0 to 49), with an otherwise identical task structure and difficulty. D3
+reaches 99.9\% routing confidence in both the naive and calibrated
+conditions, while D0/D1's confusion persists unchanged, around 48/49\% in
+the three-domain run and again in the four-domain run. This is strong
+evidence that routing-based specialization is bounded by how separable
+domains are in the model's input representation, largely independent of
+the training procedure used to teach the router.
+
+\subsection{Comparison against standard continual-learning baselines}
+\label{sec:baselines}
+
+We compared \texttt{moe\_calibrate} against two standard methods applied to
+the same dense architecture: experience replay \citep{robins1995}, in which
+each phase's batches are mixed with a retained buffer of 800 samples per
+previously-seen domain, and Elastic Weight Consolidation \citep{ewc2017},
+using diagonal empirical Fisher information and a quadratic penalty against
+each domain's post-training parameter values.
+
+EWC required extensive tuning to find any real effect, and the clearest
+effect we found did not survive an independent rerun of the identical
+procedure. An initial sweep over $\lambda \in \{500, 5{,}000, 50{,}000\}$
+showed no meaningful difference from an unprotected baseline until
+$\lambda = 50{,}000$, at which point we discovered the metric conflating
+two effects. A first bisection of the transition zone, $\lambda \in
+\{10{,}000, 20{,}000, 35{,}000\}$, tracking a domain's accuracy immediately
+after its own training phase to isolate failure to learn from later
+forgetting, found a sharp, non-monotonic pattern. $\lambda = 10{,}000$ and
+$\lambda = 20{,}000$ produced no measurable plasticity cost, with own-phase
+accuracy near 1.0. $\lambda = 35{,}000$ partially broke the ability to
+learn a new domain at all, dropping own-phase accuracy to 0.327, while
+$\lambda = 50{,}000$ recovered some of that ground with an own-phase
+accuracy of 0.738, itself a non-monotonic result given the smaller
+$\lambda = 35{,}000$ did worse. We later reran this exact bisection
+independently, same seeds, same code, same four $\lambda$ values, while
+validating a consolidated reproduction script. The cliff did not reappear.
+All four values gave own-phase accuracy of 1.000, with D0 final accuracy
+flat between 0.270 and 0.304 across the entire range
+(Figure~\ref{fig:ewc}). We report both outcomes here instead of only the
+more dramatic one. The bisection itself does not reproduce run to run, and
+we treat that as informative in its own right rather than as noise to
+average away: whatever occasionally lets EWC trade plasticity for
+stability in this setting is sensitive to run-to-run variation beyond the
+sources of nondeterminism controlled for in Section~3.3. This instability
+shows up inside a single run too, not only across the two runs compared
+here. At the selected $\lambda = 20{,}000$, the standard deviation of D1's
+final accuracy across three seeds (0.108) is six to eight times larger
+than the corresponding standard deviations for replay (0.018) or
+calibration (0.014), under an identical protocol in every other respect.
+Standard diagonal-Fisher EWC, at least as implemented here, does not have
+a dependable operating point for this architecture, and the fact that even
+its own bisection will not repeat only strengthens that conclusion.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_ewc_transition.png}
+\caption{EWC's plasticity/stability tradeoff as a function of regularization
+strength, from the independent rerun of the bisection described in the
+text. D1 own-phase accuracy (plasticity) stays flat near 1.0 across every
+$\lambda$ tested here, and D0 final accuracy (stability) never rises above
+0.30. This is the run that did not reproduce the sharp cliff found in the
+first bisection (see main text); no single figure can show both, since the
+point of this comparison is that the two runs disagree.}
+\label{fig:ewc}
+\end{figure}
+
+Table~\ref{tab:final} and Figure~\ref{fig:final} report the final
+three-way comparison, and it reads as a frontier, not a single winner.
+\texttt{moe\_calibrate} beats replay on old-domain retention by a wide
+margin (+0.15) at a real but smaller cost to new-domain plasticity
+(-0.04); replay is the better choice when learning new domains quickly
+matters more than holding on to old ones. Averaged equally across all
+three domains, \texttt{moe\_calibrate} (0.693) edges out
+\texttt{dense\_replay} (0.654), and both clearly beat the best EWC
+configuration found (0.494). This is a tradeoff to report, not a ranking
+to declare: which method is preferable depends on how a given deployment
+weighs the cost of forgetting against the cost of slow acquisition.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Final three-way comparison, mean $\pm$ std over 3 seeds. D0 is
+old-domain retention (stability), D1 is new-domain plasticity, D2 is the
+most recently trained domain, unaffected by forgetting in any condition.}
+\label{tab:final}
+\begin{tabular}{lccc}
+\toprule
+Method & D0 (stability) & D1 (plasticity) & D2 \\
+\midrule
+dense\_replay & $0.444 \pm 0.018$ & $\mathbf{0.729 \pm 0.018}$ & $0.790 \pm 0.001$ \\
+EWC (best identified, $\lambda=20{,}000$) & $0.288 \pm 0.009$ & $0.398 \pm 0.108$ & $0.795 \pm 0.004$ \\
+moe\_calibrate & $\mathbf{0.597 \pm 0.003}$ & $0.688 \pm 0.003$ & $0.793 \pm 0.002$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{fig_final_comparison.png}
+\caption{Final accuracy by domain for the three compared methods, mean
+$\pm$ std over 3 seeds. \texttt{moe\_calibrate} leads on D0, replay leads
+on D1, and all three are comparable on D2.}
+\label{fig:final}
+\end{figure}
+
+\section{Discussion}
+
+The central, well-supported finding of this paper is that explicit
+auxiliary supervision is enough to teach a Mixture-of-Experts router
+correct, high-confidence, per-domain routing, which answers the question
+\citet{myth2026}'s observational account leaves open. But that alone does
+not confer robustness to catastrophic forgetting. Two distinct and
+independently verified mechanisms undermine naive protection strategies.
+Shared-backbone representation drift invalidates a frozen router's
+decisions even when the router's own weights cannot change, and
+expert-induced residual-stream contamination undermines even a fully
+frozen router and backbone, because the experts that must stay trainable
+for continual learning sit in the same computational pathway the frozen
+components depend on.
+
+\textbf{Limitations.} This study uses a small (approximately 2M parameter),
+3-layer Transformer on synthetic sequence-classification tasks built to be
+learnable and to have controllable separability properties; results may
+not transfer to large-scale language-model MoE architectures or
+real-world domain shift. Most exploratory findings (Sections 4.1 to 4.3)
+come from single runs; only the final head-to-head comparison
+(Section~\ref{sec:baselines}) and the domain-separability test
+(Section~\ref{sec:separability}) include multi-seed statistics. The EWC
+comparison, despite a systematic bisection, may not reflect the ceiling of
+EWC-family methods generally; online EWC variants, better Fisher
+estimation, or per-layer learning-rate scaling might behave more
+predictably than the plain diagonal implementation tested here. The
+calibration procedure needs retained access to data from all
+previously-seen domains, a mild rehearsal-style assumption that does not
+hold in strict streaming settings where old data is inaccessible.
+
+\section{Conclusion}
+
+We turned an observational question about Mixture-of-Experts
+specialization, whether explicit supervision makes routing robust to
+catastrophic forgetting as opposed to the geometry-driven, fragile
+specialization \citet{myth2026} document, into a direct causal test.
+Explicit auxiliary supervision teaches correct routing within a domain's
+own training phase. That decision is then quietly overwritten by two
+independent mechanisms during subsequent training: drift in the
+shared-backbone representation, and contamination from experts sitting in
+the residual stream, which defeats even total freezing. A two-phase
+train-then-calibrate procedure recovers substantial stability at a
+measured, non-eliminable cost to plasticity. It is competitive with simple
+experience replay but not strictly better than it, and its effectiveness
+is further bounded by a domain-separability ceiling that looks like a
+property of the representation space itself rather than something the
+training procedure can fix. The appealing, brain-inspired intuition behind
+this whole line of work, that routing alone can deliver clean
+compartmentalization, does not hold without a good deal of additional
+machinery. Routing-based continual learning, at least as tested here, is
+better described as one point on a stability-plasticity frontier than as
+a solution to forgetting.
+
+\section*{Code and Data Availability}
+
+The single consolidated script that reproduces every number, table, and
+figure in this paper (task generation, model definitions, all training
+loops, and the plotting code) is publicly available at
+\url{https://github.com/Feonixid/Router-Drift}, along with the raw
+per-seed results it produces and a short account of the earlier,
+individually-superseded scripts that led to it. This is sufficient to
+reproduce every number and figure in this paper without rerunning training,
+and to rerun training from scratch if desired.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{99}
+
+\bibitem[McCloskey and Cohen(1989)]{mccloskey1989}
+McCloskey, M. and Cohen, N.~J.
+\newblock Catastrophic interference in connectionist networks: The
+sequential learning problem.
+\newblock \emph{Psychology of Learning and Motivation}, 24:109--165, 1989.
+
+\bibitem[Kirkpatrick et~al.(2017)]{ewc2017}
+Kirkpatrick, J., Pascanu, R., Rabinowitz, N., Veness, J., Desjardins, G.,
+Rusu, A.~A., Milan, K., Quan, J., Ramalho, T., Grabska-Barwinska, A.,
+Hassabis, D., Clopath, C., Kumaran, D., and Hadsell, R.
+\newblock Overcoming catastrophic forgetting in neural networks.
+\newblock \emph{Proceedings of the National Academy of Sciences},
+114(13):3521--3526, 2017.
+
+\bibitem[Robins(1995)]{robins1995}
+Robins, A.
+\newblock Catastrophic forgetting, rehearsal and pseudorehearsal.
+\newblock \emph{Connection Science}, 7(2):123--146, 1995.
+
+\bibitem[Wang et~al.(2026)]{myth2026}
+Wang, X., Hayou, S., and Nalisnick, E.
+\newblock The myth of expert specialization in MoEs: Why routing reflects
+geometry, not necessarily domain expertise.
+\newblock \emph{arXiv preprint arXiv:2604.09780}, 2026.
+
+\end{thebibliography}
+
+\appendix
+\section{Reproducibility notes}
+
+All experiments used PyTorch on two Tesla T4 GPUs (Kaggle), with models
+constructed sequentially under a fixed seed before any concurrent training,
+to avoid the RNG-race nondeterminism in weight initialization described in
+Section~3.3. \texttt{cudnn.benchmark} was disabled and
+\texttt{cudnn.deterministic} enabled; the flash and memory-efficient
+attention SDPA backends were disabled in favor of the deterministic math
+backend, after an early anomalous result raised the possibility of
+GPU-level kernel nondeterminism as a contributing factor. That specific
+possibility was not ultimately confirmed as the explanation for that
+anomaly, which was instead traced to the mechanism in Section~4.3; the
+EWC bisection's failure to reproduce (Section~\ref{sec:baselines})
+suggests some run-to-run nondeterminism remains uncontrolled despite these
+settings, and we did not exhaustively track down its source. The
+consolidated reproduction script referenced in the Code and Data
+Availability section reruns every condition reported in this paper from
+these same settings.
+
+\end{document}
